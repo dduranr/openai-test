@@ -21,7 +21,17 @@ from openai import (
 
 @dataclass(frozen=True)
 class GenerationConfig:
-    """Configuración de ejecución y control para llamadas al modelo."""
+    """Configuración de ejecución y control para llamadas al modelo.
+
+    Attributes:
+        model: Nombre del modelo de OpenAI a utilizar.
+        temperature: Temperatura de muestreo para la generación o None si no se especifica.
+        max_output_tokens: Número máximo de tokens permitidos en la salida.
+        max_retries: Número máximo de reintentos ante fallos recuperables.
+        base_backoff_seconds: Tiempo base en segundos para el cálculo de retroceso exponencial.
+        min_interval_seconds: Intervalo mínimo en segundos entre peticiones consecutivas.
+        store: Indica si se debe almacenar la interacción en el servicio de OpenAI.
+    """
 
     model: str = "gpt-6-luna"
     temperature: float | None = None
@@ -36,6 +46,11 @@ class RateLimiter:
     """Limitador simple de cadencia entre peticiones en un mismo proceso."""
 
     def __init__(self, min_interval_seconds: float) -> None:
+        """Inicializa el limitador de velocidad.
+
+        Args:
+            min_interval_seconds: Tiempo mínimo requerido en segundos entre solicitudes.
+        """
         self._min_interval = max(0.0, min_interval_seconds)
         self._last_request_at: float = 0.0
 
@@ -51,7 +66,15 @@ class RateLimiter:
 
 
 def evaluate_output(payload: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Evalúa calidad estructural y completitud básica de la respuesta JSON."""
+    """Evalúa calidad estructural y completitud básica de la respuesta JSON.
+
+    Args:
+        payload: Diccionario deserializado obtenido de la respuesta del modelo.
+
+    Returns:
+        Una tupla donde el primer elemento es un booleano indicando si la
+        respuesta es válida, y el segundo es una lista con los problemas detectados.
+    """
     issues: list[str] = []
 
     required_keys = ("summary", "confidence", "assumptions")
@@ -77,7 +100,17 @@ def evaluate_output(payload: dict[str, Any]) -> tuple[bool, list[str]]:
 
 
 def _parse_optional_temperature(raw_value: str | None) -> float | None:
-    """Convierte una variable de entorno de temperatura a float o None."""
+    """Convierte una variable de entorno de temperatura a float o None.
+
+    Args:
+        raw_value: Valor en cadena obtenido de las variables de entorno, o None.
+
+    Returns:
+        El valor numérico como float, o None si no está definido o está vacío.
+
+    Raises:
+        ValueError: Si el valor proporcionado no puede convertirse a float.
+    """
     if raw_value is None:
         return None
     cleaned = raw_value.strip()
@@ -95,7 +128,20 @@ def generate_structured_response(
     config: GenerationConfig,
     limiter: RateLimiter,
 ) -> dict[str, Any]:
-    """Ejecuta la llamada con reintentos, límite de salida y validación JSON."""
+    """Ejecuta la llamada con reintentos, límite de salida y validación JSON.
+
+    Args:
+        client: Cliente de la API de OpenAI inicializado.
+        prompt: Texto de la solicitud enviada al modelo.
+        config: Configuración de ejecución con parámetros y límites.
+        limiter: Instancia de RateLimiter para controlar la cadencia.
+
+    Returns:
+        Un diccionario con los datos estructurados y validados devueltos por el modelo.
+
+    Raises:
+        RuntimeError: Si ocurre un error no recuperable de API o se agotan los reintentos.
+    """
     json_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
@@ -183,7 +229,14 @@ def generate_structured_response(
 
 
 def main() -> None:
-    """Punto de entrada de ejemplo."""
+    """Punto de entrada de ejemplo para la ejecución de la aplicación.
+
+    Carga las variables de entorno, configura el cliente de OpenAI y realiza
+    una llamada estructurada de prueba imprimiendo el resultado por consola.
+
+    Raises:
+        RuntimeError: Si falta la clave de API `OPENAI_API_KEY` en el entorno.
+    """
     project_root_env = Path(__file__).resolve().parents[1] / ".env"
     load_dotenv(dotenv_path=project_root_env if project_root_env.is_file() else None)
 
