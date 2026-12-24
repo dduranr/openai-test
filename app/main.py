@@ -1,269 +1,135 @@
-"""Cliente extendido para Responses API con control de salida, límites y evaluación."""
+"""Ejemplo sencillo para consumir la Responses API de OpenAI con JSON Schema.
 
-from __future__ import annotations
+Carga variables de entorno desde un archivo ``.env`` si existe, envía una
+solicitud estructurada a la API de OpenAI, maneja el caso en que el modelo
+no admita ``temperature`` y valida la estructura básica del JSON devuelto.
+
+Se consume la API de OpenAI con JSON Schema, esto significa pedirle al
+modelo que no responda con texto libre, sino que devuelva un JSON que
+respete un contrato estricto (claves exactas, tipos de datos y rangos)
+definido por nosotros. Sin JSON Schema: el modelo puede responder algo como:
+"Claro, un haiku sobre IA es... Creo que mi confianza es alta, como un 0.8",
+lo cual sería un dolor de cabeza para leerlo. Con JSON Schema (strict: True):
+la API fuerza a que la salida sea un objeto JSON con exactamente:
+1. summary (string)
+2. confidence (number entre 0 y 1)
+3. assumptions (array de string)
+"""
+
 import json
 import os
-import random
-import time
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
 from dotenv import load_dotenv
-from openai import (
-    APIConnectionError,
-    APIError,
-    APIStatusError,
-    APITimeoutError,
-    OpenAI,
-    RateLimitError,
-)
+from openai import APIError, OpenAI
 
+load_dotenv()
 
-@dataclass(frozen=True)
-class GenerationConfig:
-    """Configuración de ejecución y control para llamadas al modelo.
+MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna").strip() or "gpt-6-luna"  # Modelo a invocar
+raw_temp = os.getenv("OPENAI_TEMPERATURE").strip()      # Valor crudo de temperatura
+TEMPERATURE = float(raw_temp) if raw_temp else None     # Valor final de temperatura
+MAX_OUTPUT_TOKENS = 500                                 # Límite máximo de tokens permitidos en la respuesta generada
 
-    Attributes:
-        model: Nombre del modelo de OpenAI a utilizar.
-        temperature: Temperatura de muestreo para la generación o None si no se especifica.
-        max_output_tokens: Número máximo de tokens permitidos en la salida.
-        max_retries: Número máximo de reintentos ante fallos recuperables.
-        base_backoff_seconds: Tiempo base en segundos para el cálculo de retroceso exponencial.
-        min_interval_seconds: Intervalo mínimo en segundos entre peticiones consecutivas.
-        store: Indica si se debe almacenar la interacción en el servicio de OpenAI.
-    """
-
-    model: str = "gpt-6-luna"
-    temperature: float | None = None
-    max_output_tokens: int = 600
-    max_retries: int = 4
-    base_backoff_seconds: float = 1.0
-    min_interval_seconds: float = 0.5
-    store: bool = True
-
-
-class RateLimiter:
-    """Limitador simple de cadencia entre peticiones en un mismo proceso."""
-
-    def __init__(self, min_interval_seconds: float) -> None:
-        """Inicializa el limitador de velocidad.
-
-        Args:
-            min_interval_seconds: Tiempo mínimo requerido en segundos entre solicitudes.
-        """
-        self._min_interval = max(0.0, min_interval_seconds)
-        self._last_request_at: float = 0.0
-
-    def wait(self) -> None:
-        """Espera lo necesario para respetar el intervalo mínimo configurado."""
-        if self._min_interval == 0.0:
-            return
-        now = time.monotonic()
-        elapsed = now - self._last_request_at
-        if elapsed < self._min_interval:
-            time.sleep(self._min_interval - elapsed)
-        self._last_request_at = time.monotonic()
-
-
-def evaluate_output(payload: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Evalúa calidad estructural y completitud básica de la respuesta JSON.
-
-    Args:
-        payload: Diccionario deserializado obtenido de la respuesta del modelo.
-
-    Returns:
-        Una tupla donde el primer elemento es un booleano indicando si la
-        respuesta es válida, y el segundo es una lista con los problemas detectados.
-    """
-    issues: list[str] = []
-
-    required_keys = ("summary", "confidence", "assumptions")
-    for key in required_keys:
-        if key not in payload:
-            issues.append(f"Falta la clave obligatoria: {key}")
-
-    summary = payload.get("summary")
-    if not isinstance(summary, str) or not summary.strip():
-        issues.append("El campo 'summary' debe ser un texto no vacío.")
-
-    confidence = payload.get("confidence")
-    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool):
-        issues.append("El campo 'confidence' debe ser numérico.")
-    elif not (0.0 <= float(confidence) <= 1.0):
-        issues.append("El campo 'confidence' debe estar entre 0.0 y 1.0.")
-
-    assumptions = payload.get("assumptions")
-    if not isinstance(assumptions, list) or not all(isinstance(x, str) for x in assumptions):
-        issues.append("El campo 'assumptions' debe ser una lista de cadenas.")
-
-    return len(issues) == 0, issues
-
-
-def _parse_optional_temperature(raw_value: str | None) -> float | None:
-    """Convierte una variable de entorno de temperatura a float o None.
-
-    Args:
-        raw_value: Valor en cadena obtenido de las variables de entorno, o None.
-
-    Returns:
-        El valor numérico como float, o None si no está definido o está vacío.
-
-    Raises:
-        ValueError: Si el valor proporcionado no puede convertirse a float.
-    """
-    if raw_value is None:
-        return None
-    cleaned = raw_value.strip()
-    if not cleaned:
-        return None
-    try:
-        return float(cleaned)
-    except ValueError as exc:
-        raise ValueError(f"OPENAI_TEMPERATURE inválida: '{raw_value}'.") from exc
-
-
-def generate_structured_response(
-    client: OpenAI,
-    prompt: str,
-    config: GenerationConfig,
-    limiter: RateLimiter,
-) -> dict[str, Any]:
-    """Ejecuta la llamada con reintentos, límite de salida y validación JSON.
-
-    Args:
-        client: Cliente de la API de OpenAI inicializado.
-        prompt: Texto de la solicitud enviada al modelo.
-        config: Configuración de ejecución con parámetros y límites.
-        limiter: Instancia de RateLimiter para controlar la cadencia.
-
-    Returns:
-        Un diccionario con los datos estructurados y validados devueltos por el modelo.
-
-    Raises:
-        RuntimeError: Si ocurre un error no recuperable de API o se agotan los reintentos.
-    """
-    json_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "summary": {"type": "string"},
-            "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-            "assumptions": {"type": "array", "items": {"type": "string"}},
+# Contrato JSON Schema estricto que debe cumplir la salida del modelo
+#   type                    Indica el tipo de dato esperado
+#   additionalProperties    Controla si se permiten claves extra que no estén declaradas en properties. Con False, el modelo no puede inventar campos adicionales
+#   properties              Es el mapa donde declaras cada campo permitido del objeto
+#        summary      Es la respuesta al prompt
+#        confidence   Qué tan seguro está el modelo de haber cumplido el prompt
+#        assumptions  Lista supuestos (lo que supone el modelo para dar respuesta al prompt)
+#   required                Lista de nombres de campos que tienen que aparecer sí o sí en el JSON resultante
+SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "summary": {
+            "type": "string",
+            "description": (
+                "Resumen en una sola oración basado estrictamente en el prompt; "
+                "no incluyas datos externos no mencionados."
+            ),
         },
-        "required": ["summary", "confidence", "assumptions"],
-    }
-
-    last_error: Exception | None = None
-    include_temperature = config.temperature is not None
-
-    for attempt in range(config.max_retries + 1):
-        limiter.wait()
-        request_kwargs: dict[str, Any] = {
-            "model": config.model,
-            "input": [
-                {
-                    "role": "system",
-                    "content": (
-                        "Responde únicamente con JSON válido conforme al esquema. "
-                        "No inventes datos ni métricas no presentes en el prompt."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "max_output_tokens": config.max_output_tokens,
-            "text": {
-                "format": {
-                    "type": "json_schema",
-                    "name": "task_output",
-                    "schema": json_schema,
-                    "strict": True,
-                }
-            },
-            "store": config.store,
-        }
-        if include_temperature:
-            request_kwargs["temperature"] = config.temperature
-
-        try:
-            response = client.responses.create(**request_kwargs)
-
-            raw_text = (response.output_text or "").strip()
-            if not raw_text:
-                raise ValueError("La respuesta del modelo llegó vacía.")
-
-            parsed = json.loads(raw_text)
-            if not isinstance(parsed, dict):
-                raise ValueError("El JSON devuelto no es un objeto.")
-
-            is_valid, issues = evaluate_output(parsed)
-            if not is_valid:
-                raise ValueError(f"Evaluación de calidad fallida: {'; '.join(issues)}")
-
-            return parsed
-
-        except RateLimitError as exc:
-            last_error = exc
-            sleep_for = config.base_backoff_seconds * (2**attempt) + random.uniform(0.0, 0.5)
-        except (APITimeoutError, APIConnectionError) as exc:
-            last_error = exc
-            sleep_for = config.base_backoff_seconds * (2**attempt) + random.uniform(0.0, 0.5)
-        except APIStatusError as exc:
-            last_error = exc
-            message = str(exc).lower()
-            if exc.status_code == 400 and "temperature" in message and include_temperature:
-                include_temperature = False
-                continue
-            if exc.status_code < 500:
-                raise RuntimeError(f"Error HTTP no reintentable ({exc.status_code}): {exc}") from exc
-            sleep_for = config.base_backoff_seconds * (2**attempt) + random.uniform(0.0, 0.5)
-        except (json.JSONDecodeError, ValueError) as exc:
-            last_error = exc
-            sleep_for = 0.25 * (attempt + 1)
-        except APIError as exc:
-            raise RuntimeError(f"Error de API de OpenAI: {exc}") from exc
-
-        if attempt < config.max_retries:
-            time.sleep(sleep_for)
-
-    raise RuntimeError(f"Fallo tras {config.max_retries + 1} intentos.") from last_error
+        "confidence": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": (
+                "Cobertura y respaldo en el contexto dado: 0.0 = sin evidencia o "
+                "ambiguo, 0.5 = parcialmente inferido, 1.0 = cubierto directamente "
+                "sin supuestos fuertes."
+            ),
+        },
+        "assumptions": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Lista breve de supuestos o vacíos detectados al responder; "
+                "lista vacía si no hubo supuestos."
+            ),
+        },
+    },
+    "required": ["summary", "confidence", "assumptions"],
+}
 
 
 def main() -> None:
-    """Punto de entrada de ejemplo para la ejecución de la aplicación.
+    """Ejecuta una consulta estructurada de ejemplo contra la Responses API.
 
-    Carga las variables de entorno, configura el cliente de OpenAI y realiza
-    una llamada estructurada de prueba imprimiendo el resultado por consola.
-
-    Raises:
-        RuntimeError: Si falta la clave de API `OPENAI_API_KEY` en el entorno.
+    Valida la presencia de ``OPENAI_API_KEY``, arma los parámetros de la
+    solicitud, si el modelo rechaza el param temperature reintenta una vez
+    sin ``temperature`` y muestra en consola el resultado de calidad estructural y el JSON.
     """
-    project_root_env = Path(__file__).resolve().parents[1] / ".env"
-    load_dotenv(dotenv_path=project_root_env if project_root_env.is_file() else None)
-
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    api_key = os.getenv("OPENAI_API_KEY").strip()
     if not api_key:
-        raise RuntimeError("Falta OPENAI_API_KEY en el entorno o en el archivo .env.")
+        raise RuntimeError("Falta OPENAI_API_KEY en .env o en el entorno.")
 
-    client = OpenAI(api_key=api_key)
+    client = OpenAI(api_key=api_key)  # Cliente oficial de OpenAI configurado con la API key.
+    prompt = "Resume en una frase qué es un haiku sobre IA y lista supuestos."  # Instrucción principal enviada al usuario/modelo.
 
-    temperature = _parse_optional_temperature(os.getenv("OPENAI_TEMPERATURE"))
-    config = GenerationConfig(
-        model=os.getenv("OPENAI_MODEL").strip() or "gpt-6-luna",
-        temperature=temperature,
-        max_output_tokens=500,
-        max_retries=3,
-        min_interval_seconds=0.5,
-        store=True,
+
+    # La variable params contiene los argumentos base para la llamada a client.responses.create():
+    #    model      Identifica qué modelo va a ejecutar la solicitud
+    #    input      Contiene el contenido de entrada de la conversación o tarea. Es una lista de mensajes con roles
+    #                   1. system para fijar la regla general
+    #                   2. user con el prompt
+    #    max_output_tokens  Pone un tope máximo a los tokens que puede generar la respuesta
+    #    text               Con format.type = "json_schema" y strict: True le exiges a la API que se ajuste al contrato definido en SCHEMA
+    #    store              Indica si OpenAI debe persistir/almacenar la respuesta
+    params = {
+        "model": MODEL,
+        "input": [
+            {"role": "system", "content": "Responde solo con JSON válido según el esquema."},
+            {"role": "user", "content": prompt},
+        ],
+        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "text": {"format": {"type": "json_schema", "name": "task_output", "schema": SCHEMA, "strict": True}},
+        "store": True,
+    }
+    if TEMPERATURE is not None:
+        params["temperature"] = TEMPERATURE
+
+    try:
+        response = client.responses.create(**params)  # Respuesta devuelta por la API.
+    except APIError as exc:
+        # Si el modelo no acepta temperature, reintenta una vez sin ese parámetro.
+        if "temperature" in params and "temperature" in str(exc).lower():
+            params.pop("temperature")
+            response = client.responses.create(**params)
+        else:
+            raise
+
+    data = json.loads(response.output_text or "{}")  # Objeto JSON deserializado a partir del texto de salida.
+
+    # Evaluación rápida de calidad estructural
+    missing = [k for k in ("summary", "confidence", "assumptions") if k not in data]  # Claves obligatorias ausentes en data.
+    ok = (  # Indicador booleano de que el JSON cumple tipos, rangos y campos requeridos.
+        not missing
+        and isinstance(data.get("summary"), str)
+        and bool(data["summary"].strip())
+        and isinstance(data.get("confidence"), (int, float))
+        and 0 <= data["confidence"] <= 1
+        and isinstance(data.get("assumptions"), list)
     )
-    limiter = RateLimiter(config.min_interval_seconds)
-
-    result = generate_structured_response(
-        client=client,
-        prompt="Resume en una frase qué es un haiku sobre IA y lista supuestos.",
-        config=config,
-        limiter=limiter,
-    )
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print("Calidad OK:", ok, ("| Faltan:" + ",".join(missing)) if missing else "")
+    print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
